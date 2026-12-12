@@ -159,6 +159,54 @@ async function download(name) {
 function del(name) {
   fetch(YM + "FileAction?token=" + encodeURIComponent(TOKEN) + "&action=delete&what=" + encodeURIComponent(yp(name)), { signal: AbortSignal.timeout(8000) }).catch(() => {});
 }
+// the greeting: recorded once in the Gemini voice and kept in the Yemot folder, so every call starts instantly
+const GREETING_TEXT = env.SECRETARY_GREETING || "Hi, it's your secretary. What can I do for you?";
+const GREET_NAME = "sec_hello_" + crypto.createHash("sha256").update(GREETING_TEXT + "|" + (env.SECRETARY_VOICE || "Charon")).digest("hex").slice(0, 6);
+let greetReady = false, greetP = null;
+async function ymHas(name) {
+  const r = await ymFetch(YM + "GetIVR2Dir?token=" + encodeURIComponent(TOKEN) + "&path=" + encodeURIComponent("ivr2:" + FD), {}, 8000);
+  const j = await r.json().catch(() => ({}));
+  if (j.responseStatus !== "OK") throw new Error("Yemot dir " + JSON.stringify(j).slice(0, 100));
+  return JSON.stringify(j).includes(name + ".wav");
+}
+// one-off: Gemini Live says a fixed sentence, returns 24 kHz PCM
+function liveSay(text) {
+  return new Promise((res, rej) => {
+    const models = [cfg.liveModel || "gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025"];
+    const tryModel = i => {
+      if (i >= models.length) return rej(new Error("GEMINI could not record the greeting"));
+      const ws = new WebSocket((cfg.geminiWsUrl || "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent") + "?key=" + encodeURIComponent(cfg.geminiKey));
+      const bufs = []; let done = false;
+      const fin = ok => { if (done) return; done = true; clearTimeout(to); try { ws.close(); } catch (e) {} ok ? res(Buffer.concat(bufs)) : tryModel(i + 1); };
+      const to = setTimeout(() => fin(bufs.length > 0), 20000);
+      ws.on("open", () => ws.send(JSON.stringify({ setup: { model: "models/" + models[i],
+        generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: cfg.voice || "Charon" } } } },
+        systemInstruction: { parts: [{ text: "You are a friendly, calm personal secretary answering the phone. When asked to say a sentence, say exactly that sentence and nothing else." }] } } })));
+      ws.on("message", raw => { let m; try { m = JSON.parse(raw.toString()); } catch (e) { return; }
+        if (m.setupComplete) ws.send(JSON.stringify({ clientContent: { turns: [{ role: "user", parts: [{ text: "Say exactly: " + text }] }], turnComplete: true } }));
+        for (const p of m.serverContent?.modelTurn?.parts || []) if (p.inlineData?.data) bufs.push(Buffer.from(p.inlineData.data, "base64"));
+        if (m.serverContent?.turnComplete) fin(bufs.length > 0);
+      });
+      ws.on("close", () => fin(bufs.length > 0));
+      ws.on("error", () => fin(false));
+    };
+    tryModel(0);
+  });
+}
+function ensureGreeting() {
+  if (greetReady) return Promise.resolve(true);
+  if (!greetP) greetP = (async () => {
+    try {
+      if (await ymHas(GREET_NAME)) { greetReady = true; return true; }
+      const pcm = await liveSay(GREETING_TEXT);
+      await upload(GREET_NAME, wav(to8k(pcm), 8000));
+      greetReady = true; log("Greeting recorded in the Gemini voice (" + GREET_NAME + ")");
+      return true;
+    } catch (e) { log("WARNING greeting: " + e.message); return false; }
+    finally { greetP = null; }
+  })();
+  return greetP;
+}
 // fixed sound files: a beep before recording and a soft "thinking" blip while waiting
 let assetsReady = null, assetsDone = false;
 function ensureAssets() {
@@ -281,6 +329,7 @@ const FUNCTION_DECLARATIONS = [
   { name: "mark_unread", description: "Mark an email as unread again.", parameters: O({ id: { type: "STRING" } }, ["id"]) },
 ];
 const systemPrompt = () => `You are a calm, efficient personal secretary on a PHONE CALL with your employer, handling his Gmail inbox. This is his REAL email.
+The line has already greeted him with "${GREETING_TEXT}", so don't greet him again.
 How this phone line works: he presses star, speaks, then presses hash. You hear his whole message at once, then answer. He can press star at any time to stop you and speak again; if your previous answer was cut off, don't repeat it unless asked.
 Style:
 - Speak naturally and briefly, like a real secretary on the phone. No menus, no lists of options, never mention keys or buttons unless he asks how the line works.
@@ -486,6 +535,7 @@ async function step(s, q) {
     case "ans": case "hold":
       if (val) { s.live.interrupted(); s.idle = 0; return recordAsk(s); } // star (or any key) = he wants to talk
       return speakNext(s);
+    case "greet":
     case "wait":
       if (val) { s.idle = 0; return recordAsk(s); }
       if (++s.idle >= 3) { s.ending = true; await s.live.sendText("(He has been silent for a while. Say a very short goodbye.)"); return speakNext(s); }
@@ -510,24 +560,19 @@ async function handleYemot(q) {
   let s = calls[id];
   if (!s) {
     if (!allowed(q)) { log(`Rejected caller ${q.ApiPhone || "unknown"}`); return "id_list_message=t-" + "המספר אינו מורשה" + "&" + HANGUP; }
-    s = calls[id] = { n: 0, p: "", e: crypto.randomBytes(3).toString("hex"), mode: "hold", idle: 0, live: new LiveCall(id), t: Date.now() };
+    s = calls[id] = { n: 0, p: "", e: crypto.randomBytes(3).toString("hex"), mode: "", idle: 0, live: new LiveCall(id), t: Date.now() };
     log(`[${id}] call from ${q.ApiPhone}`);
-    s.boot = (async () => {
-      await s.live.ready;
-      await s.live.sendText("(The phone call has just connected. Greet him in one short sentence, e.g. 'Hi, it's your secretary, what can I do for you?' Don't check email until he asks.)");
-    })();
-    s.boot.catch(() => {});
-    const assetsOk = await Promise.race([ensureAssets(), sleep(4000).then(() => false)]);
-    const booted = await Promise.race([s.boot.then(() => true, e => e), sleep(3000).then(() => false)]);
-    if (booted instanceof Error) { delete calls[id]; return spokenError(booted); }
-    if (booted) return speakNext(s);
-    return assetsOk ? holdBlip(s) : holdText(s);
+    s.boot = s.live.ready;                       // Gemini connects while the greeting plays
+    ensureAssets(); ensureGreeting();
+    // greeting straight away: the Gemini-voice file if it's known to be there, otherwise Yemot says "שלום"
+    const greet = greetReady ? "f-" + FD + "/" + GREET_NAME : "t-" + "שלום";
+    s.mode = "greet";
+    return "read=" + greet + (assetsDone ? ".f-" + FD + "/sec_beep" : "") + "=" + P(s) + ",no,1,1," + WAIT_SEC + TAP_EMPTY;
   }
   s.t = Date.now();
-  if (s.boot) {
-    const booted = await Promise.race([s.boot.then(() => true, e => e), sleep(HOLD_MS).then(() => false)]);
+  if (s.boot && s.mode === "rec") {
+    const booted = await Promise.race([s.boot.then(() => true, e => e), sleep(8000).then(() => false)]);
     if (booted instanceof Error) { delete calls[id]; return spokenError(booted); }
-    if (!booted) return assetsDone ? holdBlip(s) : holdText(s);
     s.boot = null;
   }
   try { return await step(s, q); }
@@ -558,7 +603,12 @@ async function main() {
   log(`Email secretary listening on ${PORT}`);
   log(sealed ? "Gmail link unlocked with a Gemini key from Render." : (cfg.scriptUrl ? "Gmail link from GMAIL_SCRIPT_URL." : "WARNING: Gmail link not available (no matching Gemini key in Render)."));
   if (!cfg.yemotToken) log("WARNING: YEMOT_TOKEN is missing in Render.");
-  if (cfg.yemotToken) ensureAssets();
+  if (cfg.yemotToken) { ensureAssets(); if (cfg.geminiKey) ensureGreeting(); }
+  const selfUrl = env.RENDER_EXTERNAL_URL || env.KEEP_AWAKE_URL;
+  if (selfUrl && env.KEEP_AWAKE !== "0") {
+    setInterval(() => fetch(selfUrl.replace(/\/$/, "") + "/", { signal: AbortSignal.timeout(20000) }).catch(() => {}), 10 * 60 * 1000).unref();
+    log("Keep-awake ping every 10 minutes: " + selfUrl);
+  }
   if (cfg.scriptUrl) { try { const v = await gmail("version"); log(`Gmail link OK (script version ${v.version}).`); } catch (e) { log("WARNING Gmail link: " + e.message); } }
 }
 if (require.main === module) main().catch(e => { console.error(e.message); process.exit(1); });
