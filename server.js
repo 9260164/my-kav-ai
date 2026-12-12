@@ -160,13 +160,15 @@ function del(name) {
   fetch(YM + "FileAction?token=" + encodeURIComponent(TOKEN) + "&action=delete&what=" + encodeURIComponent(yp(name)), { signal: AbortSignal.timeout(8000) }).catch(() => {});
 }
 // fixed sound files: a beep before recording and a soft "thinking" blip while waiting
-let assetsReady = null;
+let assetsReady = null, assetsDone = false;
 function ensureAssets() {
   if (!assetsReady) assetsReady = (async () => {
     await upload("sec_beep", tone(0.3, 1000, 1000, 11000));
     await upload("sec_blip", tone(0.22, 660, 880, 3500, 1.0));
     log("Yemot sound files uploaded to extension " + FD);
-  })().catch(e => { assetsReady = null; log("WARNING " + e.message); });
+    assetsDone = true;
+    return true;
+  })().catch(e => { assetsReady = null; log("WARNING " + e.message); return false; });
   return assetsReady;
 }
 
@@ -309,12 +311,26 @@ class LiveCall {
     this.connect();
   }
   connect(contextNote) {
-    this.ready = new Promise((res, rej) => {
+    const models = [...new Set([cfg.liveModel || "gemini-3.8-live", "gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025"])];
+    const start = this.modelIdx || 0;
+    this.ready = (async () => {
+      let last;
+      for (let i = start; i < models.length; i++) {
+        try { await this.connectOnce(models[i], contextNote); this.modelIdx = i; if (i) log(`[${this.id}] using ${models[i]}`); return; }
+        catch (e) { last = e; log(`[${this.id}] ${models[i]} failed: ${e.message}`); }
+      }
+      const err = new Error("GEMINI " + (last ? last.message : "")); err.kind = "gemini"; throw err;
+    })();
+    this.ready.catch(() => {});
+    return this.ready;
+  }
+  connectOnce(model, contextNote) {
+    return new Promise((res, rej) => {
       const url = (cfg.geminiWsUrl || "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent") + "?key=" + encodeURIComponent(cfg.geminiKey);
       const ws = this.ws = new WebSocket(url);
       const to = setTimeout(() => rej(new Error("Gemini didn't answer in time")), 15000);
       ws.on("open", () => ws.send(JSON.stringify({ setup: {
-        model: "models/" + (cfg.liveModel || "gemini-3.8-live"),
+        model: "models/" + model,
         generationConfig: { responseModalities: ["AUDIO"], speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: cfg.voice || "Charon" } } } },
         systemInstruction: { parts: [{ text: systemPrompt() + (contextNote ? "\n\nThe call so far (the connection was restored, carry on naturally):\n" + contextNote : "") }] },
         tools: [{ functionDeclarations: FUNCTION_DECLARATIONS }],
@@ -328,14 +344,12 @@ class LiveCall {
         this.onMessage(m);
       });
       ws.on("close", (code, reason) => {
-        clearTimeout(to); rej(new Error("Gemini closed " + code + " " + reason));
+        clearTimeout(to); rej(new Error("closed " + code + " " + String(reason || "").slice(0, 150)));
         log(`[${this.id}] Gemini closed ${code} ${reason || ""}`);
         if (!this.closed && !this.turnDone) { this.flushPiece(true); }
       });
-      ws.on("error", e => log(`[${this.id}] Gemini error: ${e.message}`));
+      ws.on("error", e => { log(`[${this.id}] Gemini error: ${e.message}`); clearTimeout(to); rej(e); });
     });
-    this.ready.catch(() => {});
-    return this.ready;
   }
   async ensureOpen() {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) return this.ready;
@@ -413,7 +427,7 @@ class LiveCall {
     const end = Date.now() + ms;
     while (true) {
       const p = this.pieces.find(x => !x.taken);
-      if (p) { p.taken = true; if (await p.ready) return p; continue; }
+      if (p) { p.taken = true; if (await p.ready) return p; throw new Error("Yemot upload failed"); }
       if (this.turnDone) return null;
       const left = end - Date.now(); if (left <= 0) return undefined; // undefined = not ready yet
       await new Promise(r => { this.waiters.push(r); setTimeout(r, left); });
@@ -439,9 +453,19 @@ const P = s => { s.n++; s.p = "S" + s.e + s.n; return s.p; };
 const playAns = (s, files) => { s.mode = "ans"; return "read=" + files.map(f => "f-" + FD + "/" + f).join(".") + "=" + P(s) + ",no,1,1,1" + TAP_EMPTY; };
 const waitStar = (s, prompt) => { s.mode = "wait"; return "read=" + (prompt || "f-" + FD + "/sec_beep") + "=" + P(s) + ",no,1,1," + WAIT_SEC + TAP_EMPTY; };
 const recordAsk = s => { s.mode = "rec"; s.rec = "q" + s.e + "n" + (s.n + 1); return "read=f-" + FD + "/sec_beep=" + P(s) + ",no,record," + FD + "," + s.rec + ",no,,,1," + REC_MAX; };
+const holdText = s => { s.mode = "hold"; return "read=t-" + "רק רגע" + "=" + P(s) + ",no,1,1,1" + TAP_EMPTY; };
 const holdBlip = s => { s.mode = "hold"; return "read=f-" + FD + "/sec_blip=" + P(s) + ",no,1,1,1" + TAP_EMPTY; };
 
 const HANGUP = "go_to_folder=hangup";
+const sayHe = t => "id_list_message=t-" + String(t).replace(/[.\-"'&|,=]/g, " ").replace(/\s+/g, " ").trim() + "&" + HANGUP;
+function spokenError(e) {
+  const m = String((e && e.message) || e);
+  if ((e && e.kind === "gemini") || /gemini|closed 10|API key|models\//i.test(m)) return sayHe("תקלה בחיבור לג׳מיני" + (/key/i.test(m) ? " מפתח לא תקין" : /not found|model/i.test(m) ? " המודל לא נמצא" : /quota|429|exhaust/i.test(m) ? " נגמרה המכסה" : ""));
+  if (/Yemot upload/i.test(m)) return sayHe("תקלה בהעלאת קבצים לימות בדקו את הסיסמה");
+  if (/Yemot download/i.test(m)) return sayHe("תקלה בהורדת ההקלטה מימות");
+  if (/Gmail|bridge|Unauthorised/i.test(m)) return sayHe("תקלה בחיבור לג׳ימייל");
+  return sayHe("הייתה תקלה " + (m.replace(/[^A-Za-z0-9 א-ת]/g, " ").slice(0, 60)));
+}
 // gives Yemot the next thing to play for the current answer
 async function speakNext(s) {
   const p = await s.live.nextPiece(HOLD_MS);
@@ -486,15 +510,28 @@ async function handleYemot(q) {
   let s = calls[id];
   if (!s) {
     if (!allowed(q)) { log(`Rejected caller ${q.ApiPhone || "unknown"}`); return "id_list_message=t-" + "המספר אינו מורשה" + "&" + HANGUP; }
-    await ensureAssets();
-    s = calls[id] = { n: 0, p: "", e: crypto.randomBytes(3).toString("hex"), mode: "", idle: 0, live: new LiveCall(id), t: Date.now() };
+    s = calls[id] = { n: 0, p: "", e: crypto.randomBytes(3).toString("hex"), mode: "hold", idle: 0, live: new LiveCall(id), t: Date.now() };
     log(`[${id}] call from ${q.ApiPhone}`);
-    await s.live.ready;
-    await s.live.sendText("(The phone call has just connected. Greet him in one short sentence, e.g. 'Hi, it's your secretary, what can I do for you?' Don't check email until he asks.)");
-    return speakNext(s);
+    s.boot = (async () => {
+      await s.live.ready;
+      await s.live.sendText("(The phone call has just connected. Greet him in one short sentence, e.g. 'Hi, it's your secretary, what can I do for you?' Don't check email until he asks.)");
+    })();
+    s.boot.catch(() => {});
+    const assetsOk = await Promise.race([ensureAssets(), sleep(4000).then(() => false)]);
+    const booted = await Promise.race([s.boot.then(() => true, e => e), sleep(3000).then(() => false)]);
+    if (booted instanceof Error) { delete calls[id]; return spokenError(booted); }
+    if (booted) return speakNext(s);
+    return assetsOk ? holdBlip(s) : holdText(s);
   }
   s.t = Date.now();
-  return step(s, q);
+  if (s.boot) {
+    const booted = await Promise.race([s.boot.then(() => true, e => e), sleep(HOLD_MS).then(() => false)]);
+    if (booted instanceof Error) { delete calls[id]; return spokenError(booted); }
+    if (!booted) return assetsDone ? holdBlip(s) : holdText(s);
+    s.boot = null;
+  }
+  try { return await step(s, q); }
+  catch (e) { log(`[${id}] step failed: ${e.message}`); return spokenError(e); }
 }
 
 // ---------------------------------------------------------------------
@@ -509,7 +546,7 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
       if (!cfg.scriptUrl || !cfg.yemotToken || !cfg.geminiKey) { log("Not configured: missing " + [!cfg.scriptUrl && "Gmail link", !cfg.yemotToken && "YEMOT_TOKEN", !cfg.geminiKey && "Gemini key"].filter(Boolean).join(", ")); return res.end("id_list_message=t-" + "הקו עדיין לא מוגדר" + "&go_to_folder=hangup"); }
       try { res.end(await handleYemot(q)); }
-      catch (e) { log("error " + e.message); res.end("id_list_message=t-" + "הייתה תקלה נסו שוב"); }
+      catch (e) { log("error " + e.message); res.end(spokenError(e)); }
     });
     return;
   }
