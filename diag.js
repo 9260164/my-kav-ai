@@ -2,7 +2,7 @@
 // To use it, set the Render start command to "node diag.js" temporarily.
 const http = require("http");
 const { WebSocket } = require("ws");
-const S = require("./server.js");
+const S = require("./secretary.js");
 const PORT = Number(process.env.PORT) || 10000;
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const sp = t => String(t).replace(/[.\-"'&|,=]/g, " ").replace(/\s+/g, " ").trim();
