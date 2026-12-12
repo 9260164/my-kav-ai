@@ -495,7 +495,9 @@ setInterval(() => { const now = Date.now(); for (const id of Object.keys(calls))
 const idOf = q => String(q.ApiCallId || "x").replace(/[^a-zA-Z0-9]/g, "").slice(-24) || "x";
 const lastDigits = (p, n = 9) => String(p || "").replace(/\D/g, "").slice(-n);
 const callerHash = p => crypto.createHash("sha256").update("email-secretary-caller:" + lastDigits(p)).digest("hex");
-const allowed = q => lastDigits(q.ApiPhone).length === 9 && ALLOWED_CALLER_HASHES.includes(callerHash(q.ApiPhone));
+// The owner asked for the line to work from ANY number. To lock it to his own numbers again, set RESTRICT_CALLERS=1 in Render.
+const RESTRICT_CALLERS = env.RESTRICT_CALLERS === "1";
+const allowed = q => !RESTRICT_CALLERS || (lastDigits(q.ApiPhone).length === 9 && ALLOWED_CALLER_HASHES.includes(callerHash(q.ApiPhone)));
 
 // every Yemot read uses a new parameter name (Yemot keeps old ones across requests)
 const P = s => { s.n++; s.p = "S" + s.e + s.n; return s.p; };
@@ -612,4 +614,4 @@ async function main() {
   if (cfg.scriptUrl) { try { const v = await gmail("version"); log(`Gmail link OK (script version ${v.version}).`); } catch (e) { log("WARNING Gmail link: " + e.message); } }
 }
 if (require.main === module) main().catch(e => { console.error(e.message); process.exit(1); });
-module.exports = { server, handleYemot, parseWav, resample, to8k, wav, calls, cfg };
+module.exports = { server, handleYemot, parseWav, resample, to8k, wav, calls, cfg, gmail, allowed, sealedOk: !!sealed, YM, TOKEN, FD, ymFetch };
