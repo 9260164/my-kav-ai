@@ -18,7 +18,7 @@ const { WebSocket } = require("ws");
 // ---------------------------------------------------------------------
 const env = process.env;
 const keyList = v => String(v || "").split(",").map(x => x.trim()).filter(Boolean);
-const SEALED_GMAIL_LINK = "/doD6yrtTcpbZxPkfQ3Opv/DyIi5A9HItwMhFrezimF8pmC5M4WJs+SPvs2yBa1d6N/a39KQKKkRepfm2AkNARa6E/YZZRnKBD4x8bCRMmLbOYZzcM/uQCd3/Ub0kRlcgyx89SE5/rdJkdjXFiWswo4xjB+QIXX3VOWY90kV0Ldg7b/kIqyjwfI3edbfpl9lkCXW0MOXOiAwsUNWcSu1HKIfrk9ypII=";
+const SEALED_GMAIL_LINK = "rbQj6Xxahpcf/p/rDKTLKfmEKu5o1cHyGYQMJt/qAq32nQs1sn/HU44+T7w/YcQdn4mJPPVc37uVOiUuc9YnCLJ1BozBVk4c3as5nG8i+AL4eaAG/biJIKsBNYG1cr8doen+POTOSprGp1xSDaehtN3RB2mm/OiIGivY60BSoVfGGoTPZYeylAGc6O2AWGjg9a0DmoMGgVbuhmbS1SRnbFPc+b3wQTI=";
 // only these callers may use the line (SHA-256 of the last 9 digits, so the number itself isn't published)
 const ALLOWED_CALLER_HASHES = keyList(env.ALLOWED_CALLER_HASHES).length ? keyList(env.ALLOWED_CALLER_HASHES) : ["87dd855b5962348a52361fb29212361082cd1e14d56032a5038748495be1fe7a"];
 function unseal() {
